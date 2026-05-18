@@ -300,7 +300,25 @@ class VisualEventsRandomCfg(VisualEventsCfg):
 
 ######################
 ###### REWARDS #######
-######################
+##### Number of training iterations to wait before activating off-track termination.
+# Each iteration = num_steps_per_env (64) steps per env. Tune this to control
+# how long the robot gets to learn basic movement before consequences kick in.
+WARMUP_ITERATIONS = 300
+
+def bool_is_not_traversable(env):
+    # common_step_counter ticks once per simulation step per env
+    # We want to count training iterations, not episodes
+    # iterations = common_step_counter / num_steps_per_env (64)
+    iterations = env.common_step_counter // 64
+
+    if iterations < WARMUP_ITERATIONS:
+        # During warmup, robot can drive off-track without being terminated
+        return torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
+
+    # After warmup, terminate any robot off the drivable path
+    traversability = is_traversable(env)
+    return traversability == 0
+
 def is_traversable(env):
     poses = mdp.root_pos_w(env)[..., :2]
     traversability = TraversabilityHashmapUtil().get_traversability(poses)
@@ -310,15 +328,6 @@ def traversable_reward(env):
     poses = mdp.root_pos_w(env)[..., :2]
     traversability = TraversabilityHashmapUtil().get_traversability(poses)
     return torch.where(traversability, 1., -1.)
-
-def bool_is_not_traversable(env):
-    num_episodes = env.common_step_counter // env.max_episode_length
-    # delay the penalty for the first 300 episodes
-    if num_episodes < 1000:
-        return torch.zeros(env.num_envs, device=env.device) == 1
-
-    traversability = is_traversable(env)
-    return traversability == 0
 
 def is_traversable_speed_scaled(env):
     return is_traversable(env) * mdp.base_lin_vel(env)[:, 0]
@@ -330,7 +339,7 @@ def is_traversable_wheels(env):
     poses = env.scene[body_asset_cfg.name].data.body_pos_w[:, body_asset_cfg.body_ids][:, :, :2]
     B, num_body = poses.shape[:2]
     # terrain = env.scene[SceneEntityCfg("terrain").name]
-    traversability = TraversabilityHashmapUtil().get_traversability(poses.reshape(-1, 2)).reshape(B, num_body)
+    traversability = TraversibilityHashmapUtil().get_traversability(poses.reshape(-1, 2)).reshape(B, num_body)
     return torch.where(traversability == 1, 1., -5.).sum(dim=-1)
 
 def binary_is_traversable_wheels(env):
@@ -373,15 +382,14 @@ def forward_vel(env):
 ####### Visual Environment #######
 @configclass
 class VisualRewardsCfg:
-    # """Reward terms for the MDP."""
     traversablility = RewTerm(
         func=traversable_reward,
-        weight=5.,
+        weight=10.,
     )
 
     vel_rew = RewTerm(
-        func=forward_vel,
-        weight= 7.,
+        func=vel_rew_trav,
+        weight=3.,
     )
 
 ##########################
@@ -407,13 +415,16 @@ class VisualTerminationsCfg:
     out_range = DoneTerm(
         func=out_of_map,
     )
+    off_track = DoneTerm(
+        func=bool_is_not_traversable,
+    )
     
 @configclass
 class MushrVisualRLEnvCfg(ManagerBasedRLEnvCfg):
     """Configuration for the cartpole environment."""
 
     seed: int = 42
-    num_envs: int = 1024
+    num_envs: int = 256
     env_spacing: float = 0.
 
     # Reset config
@@ -471,3 +482,149 @@ class MushrVisualPlayEnvCfg(MushrVisualRLEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
+
+######################################
+###### CURRICULUM DIFFICULTY CFG #####
+######################################
+
+# Stage 2 — Easy track (same as default), termination ON, no randomization
+@configclass
+class MushrVisualEasyEnvCfg(MushrVisualRLEnvCfg):
+    """Easy track: 1 walker, large sub-groups (default settings)"""
+    events: VisualEventsCfg = VisualEventsCfg()
+
+
+# Stage 3 — Medium track: more walkers, smaller sub-groups
+@configclass
+######################################
+###### CURRICULUM DIFFICULTY CFG #####
+######################################
+
+# Stage 2 — Easy track (same difficulty as default), termination ON, no randomization
+@configclass
+class MushrVisualEasyEnvCfg(MushrVisualRLEnvCfg):
+    """Easy track: 1 walker, large sub-groups (default settings)"""
+    events: VisualEventsCfg = VisualEventsCfg()
+
+
+# === Medium difficulty ===
+@configclass
+class MushrVisualMediumTerrainCfg(VisualTerrainImporterCfg):
+    num_walkers = 2
+    group_num_rows = 25
+    group_num_cols = 25
+    sub_group_size = (group_num_rows, group_num_cols)
+    color_sampling = False
+    file_name = os.path.join(
+        WHEELEDLAB_ASSETS_DATA_DIR, 'rgb_maps',
+        time.strftime("medium_%Y%m%d_%H%M%S.usd")
+    )
+    traversability_hashmap = create_geometry(
+        file_name,
+        (500, 500),         # map_size
+        (0.5, 0.5),         # spacing
+        (100, 100),         # env_size
+        sub_group_size,
+        num_walkers,
+        color_sampling
+    )
+    usd_path = file_name
+
+
+@configclass
+class MushrVisualMediumSceneCfg(MushrVisualSceneCfg):
+    terrain = MushrVisualMediumTerrainCfg()
+
+
+@configclass
+class MushrVisualMediumEnvCfg(MushrVisualRLEnvCfg):
+    """Medium track: 2 walkers, smaller sub-groups"""
+    events: VisualEventsCfg = VisualEventsCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene = MushrVisualMediumSceneCfg(
+            num_envs=self.num_envs, env_spacing=self.env_spacing,
+        )
+
+
+# === Hard difficulty ===
+@configclass
+class MushrVisualHardTerrainCfg(VisualTerrainImporterCfg):
+    num_walkers = 4
+    group_num_rows = 15
+    group_num_cols = 15
+    sub_group_size = (group_num_rows, group_num_cols)
+    color_sampling = False
+    file_name = os.path.join(
+        WHEELEDLAB_ASSETS_DATA_DIR, 'rgb_maps',
+        time.strftime("hard_%Y%m%d_%H%M%S.usd")
+    )
+    traversability_hashmap = create_geometry(
+        file_name,
+        (500, 500),
+        (0.5, 0.5),
+        (100, 100),
+        sub_group_size,
+        num_walkers,
+        color_sampling
+    )
+    usd_path = file_name
+
+
+@configclass
+class MushrVisualHardSceneCfg(MushrVisualSceneCfg):
+    terrain = MushrVisualHardTerrainCfg()
+
+
+@configclass
+class MushrVisualHardEnvCfg(MushrVisualRLEnvCfg):
+    """Hard track: 4 walkers, very small sub-groups"""
+    events: VisualEventsCfg = VisualEventsCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene = MushrVisualHardSceneCfg(
+            num_envs=self.num_envs, env_spacing=self.env_spacing,
+        )
+
+
+# === Hard + domain randomization ===
+@configclass
+class MushrVisualHardRandomTerrainCfg(VisualTerrainImporterCfg):
+    num_walkers = 4
+    group_num_rows = 15
+    group_num_cols = 15
+    sub_group_size = (group_num_rows, group_num_cols)
+    color_sampling = True
+    file_name = os.path.join(
+        WHEELEDLAB_ASSETS_DATA_DIR, 'rgb_maps',
+        time.strftime("hardrandom_%Y%m%d_%H%M%S.usd")
+    )
+    traversability_hashmap = create_geometry(
+        file_name,
+        (500, 500),
+        (0.5, 0.5),
+        (100, 100),
+        sub_group_size,
+        num_walkers,
+        color_sampling
+    )
+    usd_path = file_name
+
+
+@configclass
+class MushrVisualHardRandomSceneCfg(MushrVisualSceneCfg):
+    terrain = MushrVisualHardRandomTerrainCfg()
+
+
+@configclass
+class MushrVisualHardRandomEnvCfg(MushrVisualRLEnvCfg):
+    """Hard track + full domain randomization"""
+    events: VisualEventsRandomCfg = VisualEventsRandomCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene = MushrVisualHardRandomSceneCfg(
+            num_envs=self.num_envs, env_spacing=self.env_spacing,
+        )

@@ -1,15 +1,16 @@
 from isaaclab.utils import configclass
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, RslRlPpoAlgorithmCfg
 
+
 @configclass
 class MushrPPORunnerCfg(RslRlOnPolicyRunnerCfg):
-    num_steps_per_env = 128
+    num_steps_per_env = 64
     max_iterations = 4000
     save_interval = 50
-    experiment_name = "ppo_mushr_visual"
-
+    experiment_name = "ppo_mushr_visual_mobilenet"
     empirical_normalization = False
     policy = RslRlPpoActorCriticCfg(
+        class_name="wheeledlab_tasks.visual.config.agents.mushr.networks.MobileNetActorCritic",
         init_noise_std=1.0,
         actor_hidden_dims=[64, 64],
         critic_hidden_dims=[64, 64],

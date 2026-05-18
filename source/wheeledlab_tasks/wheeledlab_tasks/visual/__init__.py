@@ -1,1 +1,8 @@
-from .mushr_visual_env_cfg import MushrVisualRLEnvCfg, MushrVisualPlayEnvCfg
+from .mushr_visual_env_cfg import (
+    MushrVisualRLEnvCfg,
+    MushrVisualPlayEnvCfg,
+    MushrVisualEasyEnvCfg,
+    MushrVisualMediumEnvCfg,
+    MushrVisualHardEnvCfg,
+    MushrVisualHardRandomEnvCfg,
+)

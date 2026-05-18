@@ -1,17 +1,14 @@
 import warnings
+import importlib
 import rsl_rl
 from rsl_rl import runners
 import os
 
 try:
     from tqdm import TqdmExperimentalWarning
-
-    # Remove experimental warning
     warnings.filterwarnings("ignore", category=TqdmExperimentalWarning)
     from tqdm.rich import tqdm
 except ImportError:
-    # Rich not installed, we only throw an error
-    # if the progress bar is used
     tqdm = None
 
 import time
@@ -19,23 +16,40 @@ import torch
 from collections import deque
 
 
+def _resolve_class(class_name: str):
+    """Resolve a dotted class path like 'a.b.c.MyClass' into the actual class."""
+    if "." in class_name:
+        module_path, class_name_short = class_name.rsplit(".", 1)
+        module = importlib.import_module(module_path)
+        return getattr(module, class_name_short)
+    return eval(class_name)
+
+
 class OnPolicyRunner(runners.OnPolicyRunner):
     """Override for logging purposes"""
 
     def __init__(self, env, agent_cfg, log_cfg, device="cpu"):
+        # Resolve dotted class_name in policy config before rsl_rl tries eval()
+        if "policy" in agent_cfg and "class_name" in agent_cfg["policy"]:
+            class_name = agent_cfg["policy"]["class_name"]
+            resolved = _resolve_class(class_name)
+            # rsl_rl will eval() the class_name string, so we inject the class
+            # into the globals of the rsl_rl runner module so eval() can find it
+            import rsl_rl.runners.on_policy_runner as _rsl_module
+            _rsl_module.__dict__[resolved.__name__] = resolved
+            # Replace dotted path with just the class name so eval() works
+            agent_cfg["policy"]["class_name"] = resolved.__name__
+
         super().__init__(env, agent_cfg, log_cfg.run_log_dir, device)
         self.no_log = log_cfg.no_log
         self.no_wandb = log_cfg.no_wandb
         self.logger_type = None
         if not self.no_wandb:
             self.logger_type = "wandb"
-        # self.pbar = tqdm(total=self.cfg.get("rl_max_iterations", 0))
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
-        # initialize writer
         if not self.no_log and self.logger_type == "wandb":
             from rsl_rl.utils.wandb_utils import WandbSummaryWriter
-
             self.writer = WandbSummaryWriter(
                 log_dir=self.log_dir, flush_secs=10, cfg=self.cfg
             )
@@ -50,7 +64,7 @@ class OnPolicyRunner(runners.OnPolicyRunner):
         obs, extras = self.env.get_observations()
         critic_obs = extras["observations"].get("critic", obs)
         obs, critic_obs = obs.to(self.device), critic_obs.to(self.device)
-        self.train_mode()  # switch to train mode (for dropout for example)
+        self.train_mode()
 
         ep_infos = []
         rewbuffer = deque(maxlen=100)
@@ -66,7 +80,6 @@ class OnPolicyRunner(runners.OnPolicyRunner):
         tot_iter = start_iter + num_learning_iterations
         for it in tqdm(range(start_iter, tot_iter)):
             start = time.time()
-            # Rollout
             with torch.inference_mode():
                 for i in range(self.num_steps_per_env):
                     actions = self.alg.act(obs, critic_obs)
@@ -89,9 +102,6 @@ class OnPolicyRunner(runners.OnPolicyRunner):
                     self.alg.process_env_step(rewards, dones, infos)
 
                     if not self.no_log:
-                        # Book keeping
-                        # note: we changed logging to use "log" instead of "episode" to avoid confusion with
-                        # different types of logging data (rewards, curriculum, etc.)
                         if "episode" in infos:
                             ep_infos.append(infos["episode"])
                         elif "log" in infos:
@@ -110,8 +120,6 @@ class OnPolicyRunner(runners.OnPolicyRunner):
 
                 stop = time.time()
                 collection_time = stop - start
-
-                # Learning step
                 start = stop
                 self.alg.compute_returns(critic_obs)
 
